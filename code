@@ -1,0 +1,524 @@
+/*ALUNO_1 - Joana Rego
+ALUNO_2  - Nuno Orfão
+IPLEIRIA - Instituto Politécnico de Leiria
+ESTG - Escola Superior de Tecnologia e Gestão
+EAU- Licenciatura em Engenharia Automóvel
+SEEV - Sistemas Elétricos e Eletrónicos de Veículos
+
+TP1: Pretende-se  neste  trabalho  prático  a  implementação  de um  algoritmo  que  permita a monitorização de uma célula de iões de litio 18650
+
+LINK: https://youtu.be/srtZm9hKiVk?si=R6fAyxIoQzB6pmfp
+
+*/
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <math.h>
+#include <Adafruit_ADS1X15.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <DHT.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/semphr.h"
+#include "freertos/queue.h"
+
+// ================== PINOS ==================
+#define TFT_DC    2
+#define TFT_CS    5
+#define TFT_MOSI 23
+#define TFT_SCLK 18
+#define TFT_RST   4
+
+#define I2C_SDA  21
+#define I2C_SCL  22
+
+#define PINO_BOTAO_ESTADO     27
+#define PINO_BOTAO_CARREGADOR 14
+#define PINO_BOTAO_STOP       32
+
+#define PINO_CONTROLO_CARREGADOR 33
+#define PINO_RELE_NEG 25
+#define PINO_RELE_POS 26
+
+#define PINO_DHT  13
+#define DHTTYPE   DHT11
+
+// ================== HARDWARE ==================
+Adafruit_ADS1115 ads1115;
+Adafruit_ILI9341 ecranTFT = Adafruit_ILI9341(TFT_CS, TFT_DC, TFT_MOSI, TFT_SCLK, TFT_RST);
+DHT sensorDHT(PINO_DHT, DHTTYPE);
+
+// ================== CONSTANTES ==================
+const float FATOR_DIVISOR            = 100.000f / 210.000f;
+const float RESISTENCIA_SHUNT        = 0.010f;
+const float TENSAO_MAXIMA_SEGURA     = 4.200f;
+const float OFFSET                   =22.000f;
+
+// - Vbat (A0-A1): pode chegar ~2.0V no ADS -> usa GAIN_ONE (±4.096V) para evitar saturação
+// - Shunt (A2-A3): mV -> usa GAIN_SIXTEEN (±0.256V) para melhor resolução
+static const adsGain_t GANHO_ADS_VBAT  = GAIN_ONE;
+static const adsGain_t GANHO_ADS_SHUNT = GAIN_SIXTEEN;
+
+#define TEMPO_DEBOUNCE_MS 200
+
+// Limiar mínimo para atualizar display (de acordo com casas decimais)
+const float LIMIAR_TFT_DV = 0.01f;   // V: 2 casas
+const float LIMIAR_TFT_DI = 0.001f;  // I: 3 casas
+const float LIMIAR_TFT_DT = 0.01f;   // T: 2 casas
+
+// ================== ESTADOS ==================
+typedef enum {
+  ESTADO_BOASVINDAS = 0,
+  ESTADO_MONITOR,
+  ESTADO_CARGA,
+  ESTADO_PARADO_SEGURANCA, 
+  ESTADO_INVALIDO
+} EstadoSistema_t;
+
+// ================== DADOS ==================
+typedef struct {
+  float vbat;
+  float corrente;
+  float temperatura;
+  TickType_t ts;
+} DadosSensores_t;
+
+typedef struct {
+  EstadoSistema_t estado;
+  DadosSensores_t dados;
+  bool sistemaSeguro;
+} MensagemUI_t;
+
+// ================== Eventos e Comandos ==================
+typedef enum { BOTAO1_MONITOR, BOTAO2_CARGA, BOTAO3_STOP } IdBotao_t;
+
+typedef struct {
+  IdBotao_t id;
+  uint32_t ms;
+} EventoBotao_t;
+
+typedef enum {
+  CMD_CARREGADOR_DESLIGAR_TUDO,
+  CMD_CARREGADOR_INICIAR_CARGA
+} IdComandoCarregador_t;
+
+typedef struct {
+  IdComandoCarregador_t cmd;
+} ComandoCarregador_t;
+
+// ================== Objetos RTOS ==================
+static SemaphoreHandle_t mutexEcran = NULL;
+
+static QueueHandle_t filaSensores   = NULL;  // DadosSensores_t (overwrite)
+static QueueHandle_t filaBotoes     = NULL;  // EventoBotao_t
+static QueueHandle_t filaComandos   = NULL;  // ComandoCarregador_t
+static QueueHandle_t filaUI         = NULL;  // MensagemUI_t (overwrite)
+
+static SemaphoreHandle_t semBotao1 = NULL;
+static SemaphoreHandle_t semBotao2 = NULL;
+static SemaphoreHandle_t semBotao3 = NULL;
+
+// ================== ATUADORES ==================
+static void desligarSaidas() {
+  digitalWrite(PINO_CONTROLO_CARREGADOR, LOW);
+
+  if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+
+  digitalWrite(PINO_RELE_POS, HIGH);
+
+  if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+  }
+
+  digitalWrite(PINO_RELE_NEG, HIGH);
+}
+
+// ================== ISRs ==================
+void IRAM_ATTR isrBotao1() {
+  BaseType_t hpw = pdFALSE;
+  if (semBotao1) xSemaphoreGiveFromISR(semBotao1, &hpw);
+  if (hpw) portYIELD_FROM_ISR();
+}
+void IRAM_ATTR isrBotao2() {
+  BaseType_t hpw = pdFALSE;
+  if (semBotao2) xSemaphoreGiveFromISR(semBotao2, &hpw);
+  if (hpw) portYIELD_FROM_ISR();
+}
+void IRAM_ATTR isrBotao3() {
+  BaseType_t hpw = pdFALSE;
+  if (semBotao3) xSemaphoreGiveFromISR(semBotao3, &hpw);
+  if (hpw) portYIELD_FROM_ISR();
+}
+
+// ================== TASK Sensores ==================
+void tarefaSensores(void *pv) {
+  DadosSensores_t dados{};
+  TickType_t ultimoAcordar = xTaskGetTickCount();
+  const TickType_t periodoAds = pdMS_TO_TICKS(1000);
+
+  TickType_t ultimoDht = 0;
+  const TickType_t periodoDht = pdMS_TO_TICKS(2000);
+  float temperaturaCache = NAN;
+
+  for (;;) {
+    // ---- VBAT (A0-A1) com ganho próprio ----
+    ads1115.setGain(GANHO_ADS_VBAT);
+    int16_t adcV = ads1115.readADC_Differential_0_1();
+    float vDiff = ads1115.computeVolts(adcV);
+    dados.vbat = vDiff / FATOR_DIVISOR;
+
+    // ---- CORRENTE (A2-A3) com ganho próprio ----
+    ads1115.setGain(GANHO_ADS_SHUNT);
+    int16_t adcI = ads1115.readADC_Differential_2_3();
+    float vShunt = fabsf(ads1115.computeVolts(adcI));
+    dados.corrente = OFFSET*vShunt / RESISTENCIA_SHUNT;
+
+    TickType_t agora = xTaskGetTickCount();
+    if ((agora - ultimoDht) >= periodoDht) {
+      ultimoDht = agora;
+      float t = sensorDHT.readTemperature();
+      if (!isnan(t)) temperaturaCache = t;
+    }
+    dados.temperatura = temperaturaCache;
+    dados.ts = agora;
+
+    xQueueOverwrite(filaSensores, &dados);
+    vTaskDelayUntil(&ultimoAcordar, periodoAds);
+  }
+}
+
+// ================== TASK Botões ==================
+void tarefaBotoes(void *pv) {
+  for (;;) {
+    if (xSemaphoreTake(semBotao1, pdMS_TO_TICKS(10))) {
+      EventoBotao_t e{ BOTAO1_MONITOR, millis() };
+      xQueueSend(filaBotoes, &e, 0);
+    }
+    if (xSemaphoreTake(semBotao2, pdMS_TO_TICKS(10))) {
+      EventoBotao_t e{ BOTAO2_CARGA, millis() };
+      xQueueSend(filaBotoes, &e, 0);
+    }
+    if (xSemaphoreTake(semBotao3, pdMS_TO_TICKS(10))) {
+      EventoBotao_t e{ BOTAO3_STOP, millis() };
+      xQueueSend(filaBotoes, &e, 0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// ================== TASK Cérebro ==================
+void tarefaCerebro(void *pv) {
+  EstadoSistema_t estado = ESTADO_BOASVINDAS;
+  EstadoSistema_t ultimoEstado = ESTADO_INVALIDO;
+
+  bool sistemaSeguro = true;
+  DadosSensores_t ultimoSensor{};
+  uint32_t ultimoMsBotao[3] = {0, 0, 0};
+
+  TickType_t ultimoEnvioUI = xTaskGetTickCount();
+  const TickType_t PERIODO_MIN_UI = pdMS_TO_TICKS(250);
+
+  for (;;) {
+    bool recebeuSensor = false;
+    bool estadoMudou = false;
+
+    DadosSensores_t s;
+    if (xQueueReceive(filaSensores, &s, pdMS_TO_TICKS(50)) == pdTRUE) {
+      ultimoSensor = s;
+      recebeuSensor = true;
+
+      if (sistemaSeguro && ultimoSensor.vbat >= TENSAO_MAXIMA_SEGURA) {
+        sistemaSeguro = false;
+        estado = ESTADO_PARADO_SEGURANCA;
+
+        ComandoCarregador_t c{ CMD_CARREGADOR_DESLIGAR_TUDO };
+        xQueueSend(filaComandos, &c, 0);
+      }
+    }
+
+    EventoBotao_t eb;
+    while (xQueueReceive(filaBotoes, &eb, 0) == pdTRUE) {
+      uint32_t idx = (eb.id == BOTAO1_MONITOR) ? 0 : (eb.id == BOTAO2_CARGA) ? 1 : 2;
+      if (eb.ms - ultimoMsBotao[idx] < TEMPO_DEBOUNCE_MS) continue;
+      ultimoMsBotao[idx] = eb.ms;
+
+      if (eb.id == BOTAO3_STOP) {
+        if (sistemaSeguro) {
+          estado = ESTADO_BOASVINDAS;
+          ComandoCarregador_t c{ CMD_CARREGADOR_DESLIGAR_TUDO };
+          xQueueSend(filaComandos, &c, 0);
+        }
+        continue;
+      }
+
+      if (!sistemaSeguro) continue;
+
+      if (eb.id == BOTAO1_MONITOR) estado = ESTADO_MONITOR;
+      if (eb.id == BOTAO2_CARGA)   estado = ESTADO_CARGA;
+    }
+
+    if (estado != ultimoEstado) {
+      estadoMudou = true;
+
+      if (estado == ESTADO_CARGA && sistemaSeguro) {
+        ComandoCarregador_t c{ CMD_CARREGADOR_INICIAR_CARGA };
+        xQueueSend(filaComandos, &c, 0);
+      }
+
+      if (ultimoEstado == ESTADO_CARGA && estado != ESTADO_CARGA) {
+        ComandoCarregador_t c{ CMD_CARREGADOR_DESLIGAR_TUDO };
+        xQueueSend(filaComandos, &c, 0);
+      }
+
+      ultimoEstado = estado;
+    }
+
+    TickType_t agora = xTaskGetTickCount();
+    if (recebeuSensor || estadoMudou || (agora - ultimoEnvioUI) >= PERIODO_MIN_UI) {
+      MensagemUI_t ui;
+      ui.estado = estado;
+      ui.dados = ultimoSensor;
+      ui.sistemaSeguro = sistemaSeguro;
+      xQueueOverwrite(filaUI, &ui);
+      ultimoEnvioUI = agora;
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
+
+// ================== TASK Carregador ==================
+void tarefaCarregador(void *pv) {
+  pinMode(PINO_CONTROLO_CARREGADOR, OUTPUT);
+  pinMode(PINO_RELE_NEG, OUTPUT);
+  pinMode(PINO_RELE_POS, OUTPUT);
+
+  desligarSaidas();
+
+  for (;;) {
+    ComandoCarregador_t cmd;
+    if (xQueueReceive(filaComandos, &cmd, portMAX_DELAY) == pdTRUE) {
+      if (cmd.cmd == CMD_CARREGADOR_DESLIGAR_TUDO) {
+        desligarSaidas();
+      } else if (cmd.cmd == CMD_CARREGADOR_INICIAR_CARGA) {
+        digitalWrite(PINO_RELE_NEG, LOW);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        digitalWrite(PINO_RELE_POS, LOW);
+        vTaskDelay(pdMS_TO_TICKS(200));
+        digitalWrite(PINO_CONTROLO_CARREGADOR, HIGH);
+      }
+    }
+  }
+}
+
+// ================== ECRÃ (labels fixos + limiar) ==================
+static void desenharBoasVindas() {
+  ecranTFT.fillScreen(ILI9341_BLACK);
+  ecranTFT.setTextColor(ILI9341_WHITE);
+  ecranTFT.setTextSize(2);
+  ecranTFT.setCursor(10, 40);  ecranTFT.println("Carregador 18650");
+  ecranTFT.setCursor(10, 70);  ecranTFT.println("Pressione um botao");
+  ecranTFT.setCursor(10, 100); ecranTFT.println("1: Monitor V+T");
+  ecranTFT.setCursor(10, 130); ecranTFT.println("2: Carga V+I+T");
+  ecranTFT.setCursor(10, 160); ecranTFT.println("3: Stop ");
+}
+
+static void desenharValor(int x, int y, int w, int h, const char *txt) {
+  ecranTFT.fillRect(x, y, w, h, ILI9341_BLACK);
+  ecranTFT.setCursor(x, y);
+  ecranTFT.print(txt);
+}
+
+static void desenharLayoutMonitor() {
+  ecranTFT.fillScreen(ILI9341_BLACK);
+  ecranTFT.setTextColor(ILI9341_WHITE);
+  ecranTFT.setTextSize(2);
+
+  ecranTFT.setCursor(10, 20); ecranTFT.println("MODO MONITOR");
+
+  ecranTFT.setCursor(10, 60); ecranTFT.print("Vbat:");
+  ecranTFT.setCursor(10, 90); ecranTFT.print("Temp:");
+}
+
+static void desenharLayoutCarga() {
+  ecranTFT.fillScreen(ILI9341_BLACK);
+  ecranTFT.setTextColor(ILI9341_WHITE);
+  ecranTFT.setTextSize(2);
+
+  ecranTFT.setCursor(10, 20); ecranTFT.println("MODO CARGA");
+
+  ecranTFT.setCursor(10, 60);  ecranTFT.print("Vbat:");
+  ecranTFT.setCursor(10, 90);  ecranTFT.print("I:");
+  ecranTFT.setCursor(10, 120); ecranTFT.print("Temp:");
+}
+
+static void desenharParadoSeguranca() {
+  ecranTFT.fillScreen(ILI9341_RED);
+  ecranTFT.setTextColor(ILI9341_WHITE);
+  ecranTFT.setTextSize(2);
+  ecranTFT.setCursor(10, 60);  ecranTFT.println("SISTEMA DESLIGADO");
+  ecranTFT.setCursor(10, 100); ecranTFT.println("Seguranca: OFF");
+  ecranTFT.setCursor(10, 140); ecranTFT.println("Reset necessario");
+}
+
+void tarefaEcran(void *pv) {
+  MensagemUI_t msg;
+  msg.estado = ESTADO_INVALIDO;
+  msg.dados = DadosSensores_t{};
+  msg.sistemaSeguro = true;
+
+  EstadoSistema_t ultimoEstado = ESTADO_INVALIDO;
+
+  float ultimoV = NAN;
+  float ultimoI = NAN;
+  float ultimoT = NAN;
+
+  const int XV = 100;
+  const int WV = 200;
+  const int HV = 20;
+
+  char buf[24];
+
+  for (;;) {
+    xQueueReceive(filaUI, &msg, portMAX_DELAY);
+
+    bool estadoMudou = (msg.estado != ultimoEstado);
+
+    if (xSemaphoreTake(mutexEcran, pdMS_TO_TICKS(50))) {
+
+      if (estadoMudou) {
+        switch (msg.estado) {
+          case ESTADO_BOASVINDAS:      desenharBoasVindas();        break;
+          case ESTADO_MONITOR:        desenharLayoutMonitor();     break;
+          case ESTADO_CARGA:          desenharLayoutCarga();       break;
+          case ESTADO_PARADO_SEGURANCA: desenharParadoSeguranca(); break;
+          default: break;
+        }
+        ultimoEstado = msg.estado;
+
+        ultimoV = NAN;
+        ultimoI = NAN;
+        ultimoT = NAN;
+      }
+
+      if (msg.estado == ESTADO_MONITOR) {
+        if (isnan(ultimoV) || fabsf(msg.dados.vbat - ultimoV) >= LIMIAR_TFT_DV) {
+          snprintf(buf, sizeof(buf), "%.2f V", msg.dados.vbat);
+          desenharValor(XV, 60, WV, HV, buf);
+          ultimoV = msg.dados.vbat;
+        }
+
+        if (isnan(msg.dados.temperatura)) {
+          if (!isnan(ultimoT)) {
+            desenharValor(XV, 90, WV, HV, "---");
+            ultimoT = NAN;
+          }
+        } else {
+          if (isnan(ultimoT) || fabsf(msg.dados.temperatura - ultimoT) >= LIMIAR_TFT_DT) {
+            snprintf(buf, sizeof(buf), "%.2f C", msg.dados.temperatura);
+            desenharValor(XV, 90, WV, HV, buf);
+            ultimoT = msg.dados.temperatura;
+          }
+        }
+      }
+
+      if (msg.estado == ESTADO_CARGA) {
+        if (isnan(ultimoV) || fabsf(msg.dados.vbat - ultimoV) >= LIMIAR_TFT_DV) {
+          snprintf(buf, sizeof(buf), "%.2f V", msg.dados.vbat);
+          desenharValor(XV, 60, WV, HV, buf);
+          ultimoV = msg.dados.vbat;
+        }
+
+        if (isnan(ultimoI) || fabsf(msg.dados.corrente - ultimoI) >= LIMIAR_TFT_DI) {
+          snprintf(buf, sizeof(buf), "%.3f A", msg.dados.corrente);
+          desenharValor(XV, 90, WV, HV, buf);
+          ultimoI = msg.dados.corrente;
+        }
+
+        if (isnan(msg.dados.temperatura)) {
+          if (!isnan(ultimoT)) {
+            desenharValor(XV, 120, WV, HV, "---");
+            ultimoT = NAN;
+          }
+        } else {
+          if (isnan(ultimoT) || fabsf(msg.dados.temperatura - ultimoT) >= LIMIAR_TFT_DT) {
+            snprintf(buf, sizeof(buf), "%.2f C", msg.dados.temperatura);
+            desenharValor(XV, 120, WV, HV, buf);
+            ultimoT = msg.dados.temperatura;
+          }
+        }
+      }
+
+      xSemaphoreGive(mutexEcran);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(5));
+  }
+}
+
+// ================== SETUP ==================
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(PINO_CONTROLO_CARREGADOR, OUTPUT);
+  pinMode(PINO_RELE_NEG, OUTPUT);
+  pinMode(PINO_RELE_POS, OUTPUT);
+  desligarSaidas();
+
+  pinMode(PINO_BOTAO_ESTADO, INPUT_PULLUP);
+  pinMode(PINO_BOTAO_CARREGADOR, INPUT_PULLUP);
+  pinMode(PINO_BOTAO_STOP, INPUT_PULLUP);
+
+  pinMode(PINO_DHT, INPUT_PULLUP);
+  sensorDHT.begin();
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  mutexEcran   = xSemaphoreCreateMutex();
+  filaSensores = xQueueCreate(1, sizeof(DadosSensores_t));
+  filaBotoes   = xQueueCreate(10, sizeof(EventoBotao_t));
+  filaComandos = xQueueCreate(5, sizeof(ComandoCarregador_t));
+  filaUI       = xQueueCreate(1, sizeof(MensagemUI_t));
+
+  semBotao1 = xSemaphoreCreateCounting(10, 0);
+  semBotao2 = xSemaphoreCreateCounting(10, 0);
+  semBotao3 = xSemaphoreCreateCounting(10, 0);
+
+  if (!mutexEcran || !filaSensores || !filaBotoes || !filaComandos || !filaUI ||
+      !semBotao1 || !semBotao2 || !semBotao3) {
+    Serial.println("ERRO: Falha a criar objetos FreeRTOS");
+    while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+  }
+
+  if (!ads1115.begin()) {
+    Serial.println("ERRO: ADS1115 nao iniciou");
+  }
+
+  
+  ads1115.setGain(GANHO_ADS_VBAT);
+
+  ecranTFT.begin();
+  ecranTFT.setRotation(1);
+  desenharBoasVindas();
+
+  attachInterrupt(digitalPinToInterrupt(PINO_BOTAO_ESTADO), isrBotao1, FALLING);
+  attachInterrupt(digitalPinToInterrupt(PINO_BOTAO_CARREGADOR), isrBotao2, FALLING);
+  attachInterrupt(digitalPinToInterrupt(PINO_BOTAO_STOP), isrBotao3, FALLING);
+
+  xTaskCreatePinnedToCore(tarefaSensores,   "Sensores",   4096, NULL, 3, NULL, 1);
+  xTaskCreatePinnedToCore(tarefaBotoes,     "Botoes",     4096, NULL, 3, NULL, 0);
+  xTaskCreatePinnedToCore(tarefaCerebro,    "Cerebro",    4096, NULL, 4, NULL, 0);
+  xTaskCreatePinnedToCore(tarefaCarregador, "Carregador", 4096, NULL, 2, NULL, 0);
+  xTaskCreatePinnedToCore(tarefaEcran,      "Ecran",      8192, NULL, 1, NULL, 0);
+
+  Serial.println("Arranque OK");
+}
+
+void loop() {
+  vTaskDelete(NULL);
+}
